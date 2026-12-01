@@ -1,0 +1,27 @@
+name: Windows offline launcher test
+on:
+  push:
+    branches: [offline-contas-wip]
+    paths: [.github/workflows/windows-offline-test.yml, starling-offline-wip.patch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply experimental offline patch
+        shell: bash
+        run: git apply --check starling-offline-wip.patch && git apply starling-offline-wip.patch
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows launcher
+        working-directory: launcher
+        run: cargo build --release --locked
+      - name: Publish Windows exe as build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-launcher-offline-experimental-windows-x64
+          path: launcher/target/release/horizon-launcher.exe
+          if-no-files-found: error
+          retention-days: 7
