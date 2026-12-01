@@ -17,7 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Windows launcher
         working-directory: launcher
-        run: cargo build --release --locked
+        run: cargo build --release
       - name: Publish Windows exe as build artifact
         uses: actions/upload-artifact@v4
         with:
