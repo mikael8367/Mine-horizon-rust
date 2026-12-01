@@ -1456,7 +1456,7 @@ index 694a084..40b76ed 100644
 +    assert_eq!(value_after("--xuid"), "");
 +}
 diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index 063baaf..75cd503 100644
+index 063baaf..eac9a91 100644
 --- a/launcher/src/main.rs
 +++ b/launcher/src/main.rs
 @@ -371,6 +371,14 @@ struct Launcher {
@@ -1496,7 +1496,32 @@ index 063baaf..75cd503 100644
          {
              self.load_auth_statuses(false);
          }
-@@ -1622,9 +1636,13 @@ impl Launcher {
+@@ -1353,15 +1367,19 @@ impl Launcher {
+                 Msg::Exit(job, result) => {
+                     // A preparation (or a build) ended: the disk may have changed under the pages.
+                     backend::forget_prepared();
+-                    let error = result.err();
++                    let mut error = result.err();
+                     match job {
+                         Job::Prepare => {
+                             self.preparing = false;
+-                            // Play pressed before the version was prepared plays now.
++                            // A successful worker is not enough: incomplete files must never
++                            // turn a Play request into a silent no-op.
+                             if let Some(tag) = self.play_when_prepared.take() {
+-                                if error.is_none() && backend::check_prepared(&tag) {
+-                                    self.starting_pack = None;
+-                                    self.start_client(tag);
++                                if error.is_none() {
++                                    error = preparation_validation_error(&tag, backend::check_prepared(&tag));
++                                    if error.is_none() {
++                                        self.starting_pack = None;
++                                        self.start_client(tag);
++                                    }
+                                 }
+                             }
+                             if let (None, Some(started)) = (&error, self.prepare_started.take()) {
+@@ -1622,9 +1640,13 @@ impl Launcher {
          cx.notify();
      }
  
@@ -1512,7 +1537,7 @@ index 063baaf..75cd503 100644
          let Some(tag) = self.selected().cloned() else {
              return;
          };
-@@ -1674,6 +1692,37 @@ impl Launcher {
+@@ -1674,6 +1696,40 @@ impl Launcher {
          self.download_seen = None;
      }
  
@@ -1542,7 +1567,10 @@ index 063baaf..75cd503 100644
 +    fn play_owner(&self) -> Option<bool> {
 +        play_owner(
 +            self.owner,
-+            self.accounts.selected().is_some_and(|account| account.offline),
++            self.accounts
++                .selected()
++                .or_else(|| self.accounts.accounts.first())
++                .is_some_and(|account| account.offline),
 +            horizon_launcher::developer_offline::selected(),
 +        )
 +    }
@@ -1550,7 +1578,7 @@ index 063baaf..75cd503 100644
      fn play(&mut self) {
          let java = self
              .selected_instance()
-@@ -1755,6 +1804,10 @@ impl Launcher {
+@@ -1755,6 +1811,10 @@ impl Launcher {
      /// Starts the game: the session first (a network round trip when the token needs
      /// renewing), then `drain` starts the process when it arrives.
      fn start_client(&mut self, tag: String) {
@@ -1561,7 +1589,7 @@ index 063baaf..75cd503 100644
          self.client_error = None;
          self.crash = None;
          self.prepare_log.clear();
-@@ -1808,8 +1861,9 @@ impl Launcher {
+@@ -1808,8 +1868,9 @@ impl Launcher {
  
      fn load_profile_heads(&mut self) {
          let resources = self.game_resources();
@@ -1573,7 +1601,7 @@ index 063baaf..75cd503 100644
      }
  
      fn begin_auth_job(&mut self, uuid: &str) -> Option<u64> {
-@@ -1828,6 +1882,11 @@ impl Launcher {
+@@ -1828,6 +1889,11 @@ impl Launcher {
      fn load_auth_statuses(&mut self, renew_due: bool) {
          self.auth_checked = Some(Instant::now());
          for account in self.accounts.accounts.clone() {
@@ -1585,7 +1613,7 @@ index 063baaf..75cd503 100644
              let Some(generation) = self.begin_auth_job(&account.uuid) else {
                  continue;
              };
-@@ -1856,6 +1915,21 @@ impl Launcher {
+@@ -1856,6 +1922,21 @@ impl Launcher {
          }
      }
  
@@ -1607,7 +1635,7 @@ index 063baaf..75cd503 100644
      fn refresh_account(&mut self, uuid: String) {
          let Some(generation) = self.begin_auth_job(&uuid) else {
              return;
-@@ -2383,6 +2457,7 @@ fn account_status_line(
+@@ -2383,6 +2464,7 @@ fn account_status_line(
              Some(State::NeedsRefresh | State::Retry) => ("reload", t.warn),
              Some(State::SignInRequired) => ("user", t.danger),
              Some(State::OwnershipRequired) => ("info-box", t.danger),
@@ -1615,10 +1643,17 @@ index 063baaf..75cd503 100644
              None => ("info-box", t.muted),
          };
          (
-@@ -2410,6 +2485,16 @@ fn sign_in_change(shown: &mut Option<SignInState>, next: SignInState) -> Option<
+@@ -2410,6 +2492,23 @@ fn sign_in_change(shown: &mut Option<SignInState>, next: SignInState) -> Option<
      Some(next)
  }
  
++/// A successful preparation must still produce a valid, complete installation.
++fn preparation_validation_error(tag: &str, ready: bool) -> Option<String> {
++    (!ready).then(|| format!(
++        "Preparation for {tag} finished, but required game files are missing or invalid. Try again or report this message."
++    ))
++}
++
 +/// Offline profiles and the developer-offline mode can prepare the offline client without a
 +/// Microsoft ownership check; otherwise preserve the asynchronously checked owner state.
 +fn play_owner(owner: Option<bool>, offline_profile: bool, developer_offline: bool) -> Option<bool> {
@@ -1632,7 +1667,7 @@ index 063baaf..75cd503 100644
  /// `owner`: whether an account here owns the game, by the keychain (`Launcher::owner`).
  fn play_press(prepared: bool, owner: Option<bool>, busy: bool) -> PlayPress {
      match (prepared, owner) {
-@@ -2427,6 +2512,26 @@ fn starts_now(prepared: bool, preparing: bool, running: bool) -> bool {
+@@ -2427,6 +2526,34 @@ fn starts_now(prepared: bool, preparing: bool, running: bool) -> bool {
      play_press(prepared, None, preparing || running) == PlayPress::Play
  }
  
@@ -1650,6 +1685,14 @@ index 063baaf..75cd503 100644
 +    }
 +
 +    #[test]
++    fn incomplete_preparation_is_reported_instead_of_silently_stopping() {
++        assert!(preparation_validation_error("test-version", true).is_none());
++        let message = preparation_validation_error("test-version", false).unwrap();
++        assert!(message.contains("test-version"));
++        assert!(message.contains("missing or invalid"));
++    }
++
++    #[test]
 +    fn busy_play_press_cannot_start_or_prepare_again() {
 +        assert_eq!(play_press(false, Some(true), true), PlayPress::Nothing);
 +        assert_eq!(play_press(true, Some(true), true), PlayPress::Nothing);
@@ -1659,7 +1702,7 @@ index 063baaf..75cd503 100644
  /// Whether `tag` can start being deleted now: it is installed, no install is writing it, and it
  /// is not already going. Another version deleting at the same time does not stop it.
  fn removable(
-@@ -4261,11 +4366,14 @@ impl Launcher {
+@@ -4261,11 +4388,14 @@ impl Launcher {
          let (mut rows, mut n) = self.microsoft_rows(cx);
          n += 1;
          let (title, detail, action) = self.sign_in_parts(cx);
@@ -1677,7 +1720,7 @@ index 063baaf..75cd503 100644
              &t,
          ));
          (rows, n)
-@@ -4281,21 +4389,9 @@ impl Launcher {
+@@ -4281,21 +4411,9 @@ impl Launcher {
          for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
              let plays = selected.as_ref() == Some(&a.uuid);
              let uuid = a.uuid.clone();
@@ -1701,7 +1744,7 @@ index 063baaf..75cd503 100644
                  let uuid = uuid.clone();
                  actions = actions.child(
                      button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(
-@@ -5706,6 +5802,7 @@ mod tests {
+@@ -5706,6 +5824,7 @@ mod tests {
              name: "TestAccount".into(),
              skin: None,
              cape: None,
