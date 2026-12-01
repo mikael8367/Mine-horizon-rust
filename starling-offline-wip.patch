@@ -1,0 +1,1169 @@
+diff --git a/launcher/src/account.rs b/launcher/src/account.rs
+index 4064ff0..583ed38 100644
+--- a/launcher/src/account.rs
++++ b/launcher/src/account.rs
+@@ -13,6 +13,7 @@
+ //! The Azure app (client ID) is Horizon's own and is configuration: `HORIZON_MSA_CLIENT_ID` at
+ //! build time, or at run time to override it. Without one, sign-in says it is not configured.
+ pub mod session;
++pub mod offline;
+ 
+ use serde_json::{json, Value};
+ use std::collections::HashMap;
+@@ -478,6 +479,9 @@ pub struct Account {
+     pub skin: Option<(String, String)>,
+     #[serde(default)]
+     pub cape: Option<String>,
++    /// True only for a local offline-mode profile; it has no Microsoft credentials.
++    #[serde(default)]
++    pub offline: bool,
+ }
+ 
+ /// The profile; none when the account has none (it doesn't own the game, or never made one).
+@@ -517,6 +521,7 @@ fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, String> {
+             ))
+         }),
+         cape: active("capes").and_then(|c| str_field(&c, "url")),
++        offline: false,
+     }))
+ }
+ 
+@@ -1836,7 +1841,30 @@ impl Accounts {
+             .iter()
+             .find(|a| a.name.eq_ignore_ascii_case(who) || a.uuid == undashed)
+     }
+-    /// Keep a new or renewed account, its secrets in the store, and select it.
++    /// Add or select a local offline-mode account. This never reads or writes SecretStore.
++    /// The caller persists the updated account list with [`Accounts::save`].
++    pub fn add_offline(&mut self, name: &str) -> Result<Account, String> {
++        let account = offline::account(name)?;
++        if let Some(existing) = self.accounts.iter().find(|a| a.uuid == account.uuid) {
++            if existing.offline && existing.name == account.name {
++                self.selected = Some(existing.uuid.clone());
++                return Ok(existing.clone());
++            }
++            return Err("That offline profile UUID is already used by another account.".into());
++        }
++        if self
++            .accounts
++            .iter()
++            .any(|a| a.name.eq_ignore_ascii_case(name))
++        {
++            return Err("An account with that name is already in the launcher.".into());
++        }
++        self.accounts.push(account.clone());
++        self.selected = Some(account.uuid.clone());
++        Ok(account)
++    }
++
++    /// Keep a new or renewed Microsoft account, its secrets in the store, and select it.
+     pub fn add(
+         &mut self,
+         store: &dyn SecretStore,
+@@ -1853,6 +1881,16 @@ impl Accounts {
+         account: Account,
+         secrets: &Secrets,
+     ) -> Result<(), String> {
++        if account.offline {
++            return Err("An offline profile cannot receive Microsoft credentials.".into());
++        }
++        if self
++            .accounts
++            .iter()
++            .any(|a| a.uuid == account.uuid && a.offline)
++        {
++            return Err("That UUID is already used by an offline profile.".into());
++        }
+         store.set(
+             &account.uuid,
+             &serde_json::to_string(secrets).map_err(|e| e.to_string())?,
+@@ -1872,7 +1910,7 @@ impl Accounts {
+         self.selected()
+             .into_iter()
+             .chain(self.accounts.iter().filter(|a| Some(*a) != self.selected()))
+-            .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
++            .any(|a| !a.offline && secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
+     }
+ 
+     /// Plays as the signed-in account `uuid`.
+@@ -1894,7 +1932,9 @@ impl Accounts {
+     /// Sign out: the secrets leave the keychain, the account the list.
+     pub fn remove(&mut self, store: &dyn SecretStore, uuid: &str) -> Result<(), String> {
+         let _operation = session::lock(store)?;
+-        store.delete(uuid)?;
++        if !self.accounts.iter().any(|a| a.uuid == uuid && a.offline) {
++            store.delete(uuid)?;
++        }
+         self.accounts.retain(|a| a.uuid != uuid);
+         if self.selected.as_deref() == Some(uuid) {
+             self.selected = None;
+@@ -1903,6 +1943,27 @@ impl Accounts {
+     }
+ }
+ 
++/// Persist and select an offline account through the same backend entry point the desktop UI can
++/// call. No Microsoft endpoint or credential-store read/write is performed.
++pub fn add_offline_account(name: &str) -> Result<Account, String> {
++    let store = store();
++    let _operation = session::lock(store)?;
++    let mut accounts = Accounts::load();
++    let account = accounts.add_offline(name)?;
++    accounts.save()?;
++    Ok(account)
++}
++
++/// Select a profile without racing sign-in, sign-out or offline-profile creation.
++/// The latest list is read, changed and saved while holding the shared accounts lock.
++pub fn select_account(uuid: &str) -> Result<Accounts, String> {
++    let _operation = session::lock(store())?;
++    let mut accounts = Accounts::load();
++    accounts.play_as(uuid)?;
++    accounts.save()?;
++    Ok(accounts)
++}
++
+ /// No account in the launcher owns Minecraft: Java Edition: the game must not start.
+ #[derive(Debug, Default, PartialEq)]
+ pub struct NoOwner {
+@@ -1938,9 +1999,10 @@ impl NoOwner {
+ /// The owner gate's pass for one launch.
+ #[derive(Debug, Default)]
+ pub struct Launch {
+-    /// The selected account and its renewed session; none when its sign-in couldn't be renewed
+-    /// now (`offline` says why).
++    /// The selected account and its renewed Microsoft session.
+     pub session: Option<(Account, Secrets)>,
++    /// A selected local profile, kept separate from Microsoft sessions and credentials.
++    pub offline_account: Option<Account>,
+     /// Why the selected account plays without its session this time.
+     pub offline: Option<String>,
+     /// An account the services said owns the game just now, the selected one first: who the
+@@ -1977,6 +2039,14 @@ pub fn launch(
+     let mut owned = false;
+     let mut unreadable = None;
+     for account in order {
++        // Offline profiles have no credentials, no ownership response, and must never be sent to
++        // Microsoft/Xbox/Minecraft endpoints.
++        if account.offline {
++            if Some(&account.uuid) == selected.as_ref() {
++                pass.offline = Some("Offline profile: no Microsoft session is used.".into());
++            }
++            continue;
++        }
+         if owned {
+             break;
+         }
+@@ -2068,6 +2138,21 @@ pub fn launch_for_game(
+     if accounts.selected().is_none() {
+         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
+     }
++    if let Some(account) = accounts.selected().filter(|a| a.offline).cloned() {
++        if !offline::valid_account(&account) {
++            return Err(NoOwner {
++                keyring: Some("The saved offline profile is invalid. Remove and add it again.".into()),
++            });
++        }
++        return Ok(Launch {
++            offline_account: Some(account.clone()),
++            offline: Some(format!(
++                "Playing as {} with a local offline profile; online-mode servers may refuse it.",
++                account.name
++            )),
++            ..Launch::default()
++        });
++    }
+     let pass = launch(ep, client_id, store, accounts)?;
+     let owns = accounts
+         .selected()
+@@ -2090,6 +2175,38 @@ pub fn write_session_file(
+     account: &Account,
+     secrets: &Secrets,
+ ) -> Result<PathBuf, String> {
++    if account.offline {
++        return Err("Offline profiles do not have Microsoft session files.".into());
++    }
++    write_session_body(
++        dir,
++        json!({
++            "name": account.name,
++            "uuid": account.uuid,
++            "access_token": secrets.minecraft_token,
++            "user_type": "msa",
++            "xuid": secrets.xuid,
++        }),
++    )
++}
++
++/// Write a session-file profile with no token or Microsoft/Xbox claims.
++pub fn write_offline_session_file(dir: &Path, account: &Account) -> Result<PathBuf, String> {
++    if !offline::valid_account(account) {
++        return Err("Invalid offline profile.".into());
++    }
++    write_session_body(
++        dir,
++        json!({
++            "name": account.name,
++            "uuid": account.uuid,
++            "user_type": "offline",
++        }),
++    )
++}
++
++/// The common restricted, unique file writer for both authenticated and offline session records.
++fn write_session_body(dir: &Path, body: Value) -> Result<PathBuf, String> {
+     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+     // The folder too is this user's only (the files already are).
+     #[cfg(unix)]
+@@ -2103,7 +2220,7 @@ pub fn write_session_file(
+             let old = e
+                 .metadata()
+                 .and_then(|m| m.modified())
+-                .is_ok_and(|m| m.elapsed().is_ok_and(|age| age > Duration::from_secs(120)));
++                .is_ok_and(|m| m.elapsed().is_ok_and(|age| age > SESSION_FILE_LIFE));
+             if old {
+                 let _ = std::fs::remove_file(e.path());
+             }
+@@ -2120,13 +2237,6 @@ pub fn write_session_file(
+     #[cfg(unix)]
+     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+     let mut file = options.open(&path).map_err(|e| e.to_string())?;
+-    let body = json!({
+-        "name": account.name,
+-        "uuid": account.uuid,
+-        "access_token": secrets.minecraft_token,
+-        "user_type": "msa",
+-        "xuid": secrets.xuid,
+-    });
+     std::io::Write::write_all(&mut file, body.to_string().as_bytes()).map_err(|e| e.to_string())?;
+     Ok(path)
+ }
+@@ -2147,7 +2257,14 @@ fn write_launch_session_file(
+     account: &Account,
+     secrets: &Secrets,
+ ) -> Result<PathBuf, String> {
+-    let path = write_session_file(dir, account, secrets)?;
++    track_launch_session(write_session_file(dir, account, secrets)?)
++}
++
++fn write_launch_offline_session_file(dir: &Path, account: &Account) -> Result<PathBuf, String> {
++    track_launch_session(write_offline_session_file(dir, account)?)
++}
++
++fn track_launch_session(path: PathBuf) -> Result<PathBuf, String> {
+     let Ok(mut unread) = UNREAD.lock() else {
+         return Ok(path);
+     };
+@@ -2211,6 +2328,9 @@ fn accept_sign_in(
+     if cancelled() {
+         return Err("Sign-in cancelled.".into());
+     }
++    if account.offline || expected.is_some_and(|expected| expected.offline) {
++        return Err("Offline profiles do not sign in through Microsoft.".into());
++    }
+     if let Some(expected) = expected {
+         if expected.uuid != account.uuid {
+             return Err(format!(
+@@ -2265,6 +2385,9 @@ impl SignIn {
+         std::thread::spawn(move || {
+             let set = |s| *thread_state.lock().unwrap() = s;
+             let result = (|| {
++                if expected.as_ref().is_some_and(|account| account.offline) {
++                    return Err("Offline profiles do not sign in through Microsoft.".into());
++                }
+                 let ep = Endpoints::live();
+                 let client_id = client_id().ok_or(NOT_CONFIGURED)?;
+                 let code = device_code(&ep, &client_id)?;
+@@ -2387,7 +2510,12 @@ fn session_file(game_home: &Path, pass: Launch, env: Vec<(&'static str, String)>
+         offline: pass.offline,
+         ..GameSession::default()
+     };
+-    if let Some((account, secrets)) = pass.session {
++    if let Some(account) = pass.offline_account {
++        match write_launch_offline_session_file(&game_home.join("sessions"), &account) {
++            Ok(file) => out.file = Some(file),
++            Err(e) => out.offline = Some(e),
++        }
++    } else if let Some((account, secrets)) = pass.session {
+         match write_launch_session_file(&game_home.join("sessions"), &account, &secrets) {
+             Ok(file) => out.file = Some(file),
+             Err(e) => out.offline = Some(e),
+@@ -2463,7 +2591,7 @@ fn account_sessions_until(
+     let others: Vec<Account> = accounts
+         .accounts
+         .iter()
+-        .filter(|a| Some(&a.uuid) != accounts.selected.as_ref())
++        .filter(|a| !a.offline && Some(&a.uuid) != accounts.selected.as_ref())
+         .cloned()
+         .collect();
+     let mut list = Vec::new();
+diff --git a/launcher/src/account/offline.rs b/launcher/src/account/offline.rs
+new file mode 100644
+index 0000000..9d60417
+--- /dev/null
++++ b/launcher/src/account/offline.rs
+@@ -0,0 +1,128 @@
++//! Offline Minecraft profiles. The UUID is Mojang's Java offline-mode UUID (UUIDv3/MD5 of
++//! `OfflinePlayer:<name>`); it identifies a local profile and is not an authentication credential.
++use super::Account;
++
++const SHIFTS: [u32; 64] = [
++    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
++    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
++    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
++    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
++];
++
++const K: [u32; 64] = [
++    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
++    0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
++    0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
++    0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
++    0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
++    0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
++    0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
++    0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
++    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
++    0xeb86d391,
++];
++
++/// Java edition offline names are 1–16 ASCII letters, digits or underscores.
++pub fn valid_name(name: &str) -> bool {
++    !name.is_empty()
++        && name.len() <= 16
++        && name
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
++}
++
++/// A stable local profile. Existing Microsoft profiles keep their existing type and credentials.
++pub fn account(name: &str) -> Result<Account, String> {
++    if !valid_name(name) {
++        return Err("Offline player names must be 1–16 letters, digits or underscores.".into());
++    }
++    Ok(Account {
++        uuid: offline_uuid(name),
++        name: name.to_owned(),
++        skin: None,
++        cape: None,
++        offline: true,
++    })
++}
++
++/// Refuse malformed/edited records instead of treating their UUID as an arbitrary player identity.
++pub fn valid_account(account: &Account) -> bool {
++    account.offline && valid_name(&account.name) && account.uuid == offline_uuid(&account.name)
++}
++
++/// Standard Minecraft Java offline UUID: UUIDv3 of `OfflinePlayer:<exact player name>`.
++pub fn offline_uuid(name: &str) -> String {
++    let mut input = b"OfflinePlayer:".to_vec();
++    input.extend_from_slice(name.as_bytes());
++    let mut digest = md5(&input);
++    digest[6] = (digest[6] & 0x0f) | 0x30; // UUID version 3
++    digest[8] = (digest[8] & 0x3f) | 0x80; // RFC 4122 variant
++    digest.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++fn md5(input: &[u8]) -> [u8; 16] {
++    let mut message = input.to_vec();
++    let bit_len = (message.len() as u64).wrapping_mul(8);
++    message.push(0x80);
++    while message.len() % 64 != 56 {
++        message.push(0);
++    }
++    message.extend_from_slice(&bit_len.to_le_bytes());
++
++    let (mut a0, mut b0, mut c0, mut d0) =
++        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
++    for block in message.chunks_exact(64) {
++        let mut words = [0u32; 16];
++        for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
++            *word = u32::from_le_bytes(bytes.try_into().expect("four-byte MD5 word"));
++        }
++        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
++        for i in 0..64 {
++            let (f, g) = match i {
++                0..=15 => ((b & c) | (!b & d), i),
++                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
++                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
++                _ => (c ^ (b | !d), (7 * i) % 16),
++            };
++            let next = b.wrapping_add(
++                a.wrapping_add(f)
++                    .wrapping_add(K[i])
++                    .wrapping_add(words[g])
++                    .rotate_left(SHIFTS[i]),
++            );
++            (a, b, c, d) = (d, next, b, c);
++        }
++        a0 = a0.wrapping_add(a);
++        b0 = b0.wrapping_add(b);
++        c0 = c0.wrapping_add(c);
++        d0 = d0.wrapping_add(d);
++    }
++    let mut digest = [0u8; 16];
++    for (chunk, word) in digest.chunks_exact_mut(4).zip([a0, b0, c0, d0]) {
++        chunk.copy_from_slice(&word.to_le_bytes());
++    }
++    digest
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn uses_the_standard_stable_offline_uuid() {
++        assert_eq!(offline_uuid("Notch"), "b50ad385829d3141a2167e7d7539ba7f");
++        assert_eq!(offline_uuid("Notch"), offline_uuid("Notch"));
++        assert_ne!(offline_uuid("Notch"), offline_uuid("notch"));
++        let profile = account("Notch").unwrap();
++        assert!(valid_account(&profile));
++    }
++
++    #[test]
++    fn validates_offline_player_name_rules() {
++        let too_long = "x".repeat(17);
++        for name in ["", "a name", "é", too_long.as_str()] {
++            assert!(!valid_name(name), "accepted invalid name {name:?}");
++        }
++        assert!(valid_name("A_12345678901234"));
++    }
++}
+diff --git a/launcher/src/account/session.rs b/launcher/src/account/session.rs
+index 9ee3ddf..f096025 100644
+--- a/launcher/src/account/session.rs
++++ b/launcher/src/account/session.rs
+@@ -40,6 +40,7 @@ impl Phase {
+ #[serde(rename_all = "snake_case")]
+ pub enum State {
+     Ready,
++    Offline,
+     NeedsRefresh,
+     SignInRequired,
+     Retry,
+@@ -60,6 +61,7 @@ impl Status {
+     pub fn label(&self) -> &'static str {
+         match self.state {
+             State::Ready => "Ready for online play",
++            State::Offline => "Offline profile",
+             State::NeedsRefresh => "Needs refresh",
+             State::SignInRequired => "Sign in again",
+             State::Retry => "Could not check sign-in",
+@@ -67,6 +69,14 @@ impl Status {
+         }
+     }
+ 
++    pub(super) fn offline_profile() -> Self {
++        Self {
++            state: State::Offline,
++            expires_at: None,
++            message: "Offline profile; no Microsoft session is used.".into(),
++        }
++    }
++
+     fn failed(message: &str) -> Self {
+         Self {
+             state: if message == DAMAGED_SIGN_IN {
+@@ -196,7 +206,7 @@ fn read(store: &dyn SecretStore, uuid: &str) -> Result<Option<Secrets>, String>
+ /// Call off the UI thread: unlocking the keychain can require user interaction.
+ /// Waits at most `STATUS_WAIT` behind another account operation (`account list`, MCP).
+ pub fn status(store: &dyn SecretStore, uuid: &str) -> Status {
+-    status_within(store, uuid, &|_| {}, Some(STATUS_WAIT))
++    status_for_uuid(store, uuid, &|_| {}, Some(STATUS_WAIT))
+ }
+ 
+ /// [`status`] for the launcher's own status workers: they run off the UI thread and show
+@@ -207,7 +217,33 @@ pub fn status_with_progress(
+     uuid: &str,
+     progress: &dyn Fn(Phase),
+ ) -> Status {
+-    status_within(store, uuid, progress, None)
++    status_for_uuid(store, uuid, progress, None)
++}
++
++fn status_for_uuid(
++    store: &dyn SecretStore,
++    uuid: &str,
++    progress: &dyn Fn(Phase),
++    within: Option<Duration>,
++) -> Status {
++    let accounts = Accounts::load();
++    match accounts.find(uuid) {
++        Some(account) => status_for_account(store, account, progress, within),
++        None => status_within(store, uuid, progress, within),
++    }
++}
++
++pub(super) fn status_for_account(
++    store: &dyn SecretStore,
++    account: &Account,
++    progress: &dyn Fn(Phase),
++    within: Option<Duration>,
++) -> Status {
++    if account.offline {
++        progress(Phase::Queued);
++        return Status::offline_profile();
++    }
++    status_within(store, &account.uuid, progress, within)
+ }
+ 
+ fn status_within(
+@@ -237,6 +273,9 @@ pub fn refresh_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Stat
+         .find(who)
+         .cloned()
+         .ok_or("That account isn't signed in.")?;
++    if account.offline {
++        return Err("Offline profiles have no Microsoft credentials to refresh.".into());
++    }
+     Ok(refresh_account(
+         &Endpoints::live(),
+         client_id().as_deref(),
+@@ -267,6 +306,9 @@ pub(super) fn refresh_account(
+     accounts: &Path,
+     progress: &dyn Fn(Phase),
+ ) -> Status {
++    if account.offline {
++        return Status::failed("Offline profiles have no Microsoft credentials to refresh.");
++    }
+     let result = (|| {
+         progress(Phase::Queued);
+         let _operation = lock(store)?;
+@@ -388,6 +430,9 @@ pub(super) fn join_server_with(
+     accounts: &Path,
+     server_id: &str,
+ ) -> Result<(), String> {
++    if account.offline {
++        return Err("Offline profiles cannot authenticate with online-mode servers.".into());
++    }
+     let status = refresh_account(ep, client_id, store, account, accounts, &|_| {});
+     if status.state != State::Ready {
+         return Err(status.message);
+diff --git a/launcher/src/account/tests.rs b/launcher/src/account/tests.rs
+index 14b0d21..d2442b6 100644
+--- a/launcher/src/account/tests.rs
++++ b/launcher/src/account/tests.rs
+@@ -238,7 +238,8 @@ fn the_whole_chain() {
+                 "slim".into()
+             )),
+             cape: Some("http://textures.minecraft.net/texture/cape2".into()),
+-        }
++                    offline: false,
++}
+     );
+     assert_eq!(secrets.minecraft_token, "mc-token");
+     assert_eq!(secrets.xuid.as_deref(), Some("2535400000000000"));
+@@ -316,7 +317,8 @@ fn notch() -> Account {
+         name: "Notch".into(),
+         skin: None,
+         cape: None,
+-    }
++            offline: false,
++}
+ }
+ 
+ /// A signed-in account's secrets: a token good for two hours, and the last ownership answer.
+@@ -413,7 +415,8 @@ fn splitscreen_gets_the_other_accounts_that_still_hold() {
+         name: name.into(),
+         skin: None,
+         cape: None,
+-    };
++            offline: false,
++};
+     let expired = Secrets {
+         minecraft_expires_at: 0,
+         ..secrets("old", true)
+@@ -493,7 +496,8 @@ fn splitscreen_never_hands_over_an_account_sent_back_to_sign_in() {
+         name: "Eve".into(),
+         skin: None,
+         cape: None,
+-    };
++            offline: false,
++};
+     accounts.add(&store, eve, &refused).unwrap();
+     accounts.selected = Some(UUID.into());
+     let dir = std::env::temp_dir().join(format!("hz-split-refused-{}", std::process::id()));
+@@ -671,7 +675,8 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
+         name: "Alex".into(),
+         skin: None,
+         cape: None,
+-    });
++            offline: false,
++});
+     accounts.selected = Some("other".into());
+     let pass = launch(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+     assert!(pass.session.is_none());
+@@ -709,7 +714,8 @@ fn the_game_plays_only_as_an_account_that_owns_it() {
+         name: "Alex".into(),
+         skin: None,
+         cape: None,
+-    });
++            offline: false,
++});
+     accounts.play_as("other").unwrap();
+     let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap_err();
+     assert!(refused
+@@ -812,7 +818,8 @@ fn accounts_keep_secrets_in_the_store_only() {
+         name: "Notch".into(),
+         skin: None,
+         cape: None,
+-    };
++            offline: false,
++};
+     let secrets = Secrets {
+         refresh_token: "r".into(),
+         sign_in_required: false,
+@@ -1048,7 +1055,8 @@ fn has_owner_asks_the_selected_account_first() {
+                 name: "Other".into(),
+                 skin: None,
+                 cape: None,
+-            },
++                            offline: false,
++},
+             &secrets("x-token", false),
+         )
+         .unwrap();
+@@ -1114,7 +1122,8 @@ fn session_files_are_private_and_complete() {
+         name: "Notch".into(),
+         skin: None,
+         cape: None,
+-    };
++            offline: false,
++};
+     let secrets = Secrets {
+         refresh_token: "r".into(),
+         sign_in_required: false,
+@@ -1168,7 +1177,8 @@ fn play_as_picks_a_signed_in_account() {
+             name: "Ludo".into(),
+             skin: None,
+             cape: None,
+-        }],
++                    offline: false,
++}],
+         ..Accounts::default()
+     };
+     a.play_as("abc").unwrap();
+@@ -2436,7 +2446,8 @@ fn a_launch_as_another_account_leaves_the_selected_one() {
+         name: "Alex".into(),
+         skin: None,
+         cape: None,
+-    });
++            offline: false,
++});
+     // This launch plays as Alex: it is Alex who is told to sign in again (Notch owning the game
+     // doesn't let Alex play), and Notch is still the one `account select` picked.
+     let refused = launch_as(&offline(), Some("test-client"), &store, &mut accounts, alex);
+@@ -2481,7 +2492,8 @@ fn splitscreen_stops_renewing_other_accounts_once_out_of_time() {
+         name: "Cal".into(),
+         skin: None,
+         cape: None,
+-    };
++            offline: false,
++};
+     accounts.add(&store, cal, &expired).unwrap();
+     accounts.selected = Some(UUID.into());
+     let dir = std::env::temp_dir().join(format!("hz-split-late-{}", std::process::id()));
+@@ -2554,7 +2566,8 @@ fn a_launch_saving_late_keeps_sign_ins_and_outs_made_meanwhile() {
+         name: name.into(),
+         skin: None,
+         cape: None,
+-    };
++            offline: false,
++};
+     let mut before = signed_in(&store, &secrets("mc-token", true));
+     before.accounts.push(other("gone", "Leaving"));
+     before.save_to(&file).unwrap();
+@@ -2583,3 +2596,144 @@ fn a_launch_saving_late_keeps_sign_ins_and_outs_made_meanwhile() {
+     assert_eq!(names, [std::ffi::OsString::from("accounts.json")]);
+     let _ = std::fs::remove_dir_all(&dir);
+ }
++
++
++#[test]
++fn offline_account_is_stable_persisted_and_has_no_keychain_entry() {
++    let store = MemoryStore::default();
++    let mut accounts = Accounts::default();
++    let first = accounts.add_offline("Mikael").unwrap();
++    let again = accounts.add_offline("Mikael").unwrap();
++    assert_eq!(first, again);
++    assert_eq!(accounts.accounts.len(), 1);
++    assert_eq!(accounts.accounts[0], first);
++    assert_eq!(accounts.selected.as_deref(), Some(first.uuid.as_str()));
++    assert!(first.offline);
++    assert_eq!(store.get(&first.uuid).unwrap(), None);
++
++    let mut random = [0u8; 8];
++    getrandom::fill(&mut random).unwrap();
++    let dir = std::env::temp_dir().join(format!(
++        "horizon-offline-account-test-{}-{}",
++        std::process::id(),
++        random.iter().map(|b| format!("{b:02x}")).collect::<String>()
++    ));
++    std::fs::create_dir(&dir).unwrap();
++    let file = dir.join("accounts.json");
++    accounts.save_to(&file).unwrap();
++    let loaded = Accounts::load_from(&file);
++    assert!(loaded.find(&first.uuid).unwrap().offline);
++    assert_eq!(loaded.selected.as_deref(), Some(first.uuid.as_str()));
++    let legacy: Account = serde_json::from_value(json!({
++        "uuid": UUID, "name": "Notch", "skin": null, "cape": null
++    })).unwrap();
++    assert!(!legacy.offline, "old Microsoft entries default to online");
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn explicitly_selected_offline_profile_skips_all_microsoft_checks() {
++    let (mocked, ep) = mock(|_| {});
++    let store = MemoryStore::default();
++    let mut accounts = Accounts::default();
++    let profile = accounts.add_offline("Mikael").unwrap();
++
++    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
++    assert_eq!(pass.offline_account, Some(profile));
++    assert!(pass.session.is_none());
++    assert!(pass.owner.is_none(), "offline profile is not ownership proof");
++    assert!(mocked.lock().unwrap().log.is_empty(), "no provider requests");
++}
++
++#[test]
++fn offline_session_file_contains_no_authentication_claims() {
++    let profile = offline::account("Mikael").unwrap();
++    let mut random = [0u8; 8];
++    getrandom::fill(&mut random).unwrap();
++    let dir = std::env::temp_dir().join(format!(
++        "horizon-offline-session-test-{}-{}",
++        std::process::id(),
++        random.iter().map(|b| format!("{b:02x}")).collect::<String>()
++    ));
++    let pass = Launch {
++        offline_account: Some(profile.clone()),
++        offline: Some("offline mode".into()),
++        ..Launch::default()
++    };
++    let game = session_file(&dir, pass, Vec::new());
++    let path = game.file.unwrap();
++    let session: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
++    assert_eq!(session["name"], profile.name);
++    assert_eq!(session["uuid"], profile.uuid);
++    assert_eq!(session["user_type"], "offline");
++    assert!(session.get("access_token").is_none());
++    assert!(session.get("xuid").is_none());
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
++        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
++    }
++    discard_unread_sessions();
++    assert!(!path.exists());
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn offline_profiles_cannot_refresh_or_join_online_servers() {
++    let (mocked, ep) = mock(|_| {});
++    let store = MemoryStore::default();
++    let profile = offline::account("Mikael").unwrap();
++    let dir = std::env::temp_dir().join(format!("horizon-offline-noop-{}", std::process::id()));
++    let status = session::refresh_with(&ep, Some("test-client"), &store, &profile, &dir);
++    assert_eq!(status.state, session::State::Retry);
++    assert!(status.message.contains("Offline profiles"));
++    let joined = session::join_server_with(
++        &ep, "http://127.0.0.1:9/session", Some("test-client"), &store, &profile, &dir, "server",
++    );
++    assert!(joined.unwrap_err().contains("online-mode"));
++    assert!(mocked.lock().unwrap().log.is_empty(), "no provider requests");
++}
++
++#[test]
++fn removing_an_offline_profile_does_not_delete_keychain_data() {
++    let store = MemoryStore::default();
++    let mut accounts = Accounts::default();
++    let profile = accounts.add_offline("Mikael").unwrap();
++    let saved = serde_json::to_string(&secrets("mc-token", true)).unwrap();
++    store.set(&profile.uuid, &saved).unwrap();
++    accounts.remove(&store, &profile.uuid).unwrap();
++    assert_eq!(store.get(&profile.uuid).unwrap().as_deref(), Some(saved.as_str()));
++    assert!(accounts.accounts.is_empty());
++}
++
++
++#[test]
++fn offline_account_status_never_reads_secrets() {
++    struct ForbiddenSecretAccess;
++    impl SecretStore for ForbiddenSecretAccess {
++        fn get(&self, _: &str) -> Result<Option<String>, String> {
++            panic!("offline status must not read secrets")
++        }
++        fn set(&self, _: &str, _: &str) -> Result<(), String> {
++            panic!("offline status must not write secrets")
++        }
++        fn delete(&self, _: &str) -> Result<(), String> {
++            panic!("offline status must not delete secrets")
++        }
++        fn persistent(&self) -> bool {
++            false
++        }
++    }
++    let profile = offline::account("Mikael").unwrap();
++    let status = session::status_for_account(
++        &ForbiddenSecretAccess,
++        &profile,
++        &|_| {},
++        Some(Duration::ZERO),
++    );
++    assert_eq!(status.state, session::State::Offline);
++    assert_eq!(status.label(), "Offline profile");
++    assert_eq!(status.expires_at, None);
++    assert!(status.message.contains("no Microsoft session"));
++}
+diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
+index 28aac12..43c2481 100644
+--- a/launcher/src/backend.rs
++++ b/launcher/src/backend.rs
+@@ -2041,7 +2041,34 @@ pub fn java_game(
+             instance.name
+         )
+     })?;
+-    let player = account::java_player()?;
++    // Offline accounts are a distinct local profile, never an owner credential. Route them
++    // through the account module's launch gate (which validates Launch.offline_account) and
++    // provide no token/XUID; Microsoft profiles retain the established owner/session path.
++    let mut accounts = account::Accounts::load();
++    let offline_selected = accounts
++        .selected()
++        .or_else(|| accounts.accounts.first())
++        .is_some_and(|profile| profile.offline);
++    let player = if offline_selected {
++        let pass = account::launch_for_game(
++            &account::Endpoints::live(),
++            account::client_id().as_deref(),
++            account::store(),
++            &mut accounts,
++        )
++        .map_err(|error| error.to_string())?;
++        let profile = pass
++            .offline_account
++            .ok_or_else(|| "The selected offline profile could not be loaded.".to_string())?;
++        crate::java_launch::Player {
++            name: profile.name,
++            uuid: profile.uuid,
++            token: String::new(),
++            xuid: String::new(),
++        }
++    } else {
++        account::java_player()?
++    };
+     let minecraft = data_dir().join("minecraft");
+     let id = mojang::relative(&game.minecraft)?;
+     let natives = minecraft.join("natives").join(&id);
+@@ -4619,6 +4646,7 @@ mod tests {
+             name: "Notch".into(),
+             skin: None,
+             cape: None,
++            offline: false,
+         };
+         let secrets = serde_json::from_str(
+             r#"{"refresh_token":"r","minecraft_token":"t","minecraft_expires_at":1,"owns":true}"#,
+diff --git a/launcher/src/glass_account.rs b/launcher/src/glass_account.rs
+index d00857f..4ad01bc 100644
+--- a/launcher/src/glass_account.rs
++++ b/launcher/src/glass_account.rs
+@@ -37,7 +37,11 @@ impl Launcher {
+             Some(a) => (
+                 Some(a.uuid.clone()),
+                 a.name.clone(),
+-                (Tone::Live, tr("Microsoft account · online servers too")),
++                if a.offline {
++                    (Tone::Off, tr("Offline profile · no Microsoft sign-in"))
++                } else {
++                    (Tone::Live, tr("Microsoft account · online servers too"))
++                },
+             ),
+             None => (
+                 None,
+@@ -89,6 +93,57 @@ impl Launcher {
+         div().flex().flex_col().child(header)
+     }
+ 
++
++    /// Local profile creation and the shared account list also appear in the non-glass Settings.
++    pub(super) fn offline_account_entry(&mut self, cx: &mut Context<Self>) -> Div {
++        let t = self.theme;
++        let focused = self.offline_name_focused;
++        let field = div()
++            .id("offline-account-name")
++            .track_focus(&self.offline_name_focus)
++            .flex().items_center().h(px(38.)).px(px(10.)).overflow_hidden()
++            .border_1().border_color(if focused { t.accent } else { t.outline })
++            .rounded(px(8.)).bg(t.well).font_family(theme::MONO).text_size(px(13.))
++            .child(line_edit::content(&self.offline_name_input, &t, focused, false, false, tr("Player name (1–16 characters)")))
++            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
++                this.offline_name_focused = true;
++                window.focus(&this.offline_name_focus, cx);
++                cx.notify();
++            }))
++            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
++                match line_edit::handle(&mut this.offline_name_input, ev, cx) {
++                    line_edit::Key::Pass => return,
++                    line_edit::Key::Escape => { this.offline_name_focused = false; window.blur(cx); },
++                    line_edit::Key::Enter => this.create_offline_account(),
++                    _ => {}
++                }
++                cx.stop_propagation(); cx.notify();
++            }));
++        let field = line_edit::mouse(field, cx, |this| &mut this.offline_name_input);
++        let mut section = div().flex().flex_col().gap(px(8.))
++            .child(ui::text(15., FontWeight::SEMIBOLD, 0.9).child(tr("Offline profiles")))
++            .child(ui::text(12., FontWeight::NORMAL, 0.6).child(tr("Create or select a local profile. It does not sign in to Microsoft.")))
++            .child(div().flex().gap(px(8.)).child(field.flex_1().min_w_0())
++                .child(button("add-offline-profile", "Create", Kind::Secondary, &t)
++                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.create_offline_account(); cx.notify(); }))))
++            .when_some(self.offline_account_error.clone(), |d, error| d.child(ui::text(12., FontWeight::NORMAL, 0.9).text_color(t.danger).child(error)));
++        let offline: Vec<_> = self.accounts.accounts.iter().filter(|a| a.offline).cloned().collect();
++        for (i, account) in offline.into_iter().enumerate() {
++            let uuid = account.uuid.clone();
++            let selected = self.accounts.selected.as_ref() == Some(&uuid);
++            let action: AnyElement = if selected {
++                div().child(tr("Selected")).into_any_element()
++            } else {
++                button(format!("select-offline-{i}"), "Play as", Kind::Ghost, &t)
++                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| { this.play_as(&uuid); cx.notify(); }))
++                    .into_any_element()
++            };
++            section = section.child(div().flex().items_center().justify_between().gap(px(8.))
++                .child(ui::text(13., FontWeight::NORMAL, 0.85).child(account.name)).child(action));
++        }
++        section
++    }
++
+     /// The Microsoft card: the accounts signed in here, then adding one (the mockup's card).
+     fn glass_microsoft_card(&mut self, cx: &mut Context<Self>) -> Div {
+         let t = self.theme;
+@@ -182,6 +237,7 @@ impl Launcher {
+                     .child(note),
+             )
+             .children(button)
++            .child(self.offline_account_entry(cx).mt(px(22.)))
+             .when(configured, |d| {
+                 d.child(
+                     ui::text(12., FontWeight::NORMAL, 0.45)
+diff --git a/launcher/src/java_launch.rs b/launcher/src/java_launch.rs
+index 3ba8d4a..33b78ae 100644
+--- a/launcher/src/java_launch.rs
++++ b/launcher/src/java_launch.rs
+@@ -375,10 +375,19 @@ pub fn command(version: &Value, launch: &Launch) -> Result<Command, String> {
+         ("auth_player_name", p.name.clone()),
+         ("auth_uuid", p.uuid.clone()),
+         ("auth_access_token", p.token.clone()),
+-        ("auth_session", format!("token:{}:{}", p.token, p.uuid)),
++        // An empty token is the explicit local/offline profile path. Do not invent a token or
++        // Xbox identity for it; Microsoft sessions always carry their real access token.
++        (
++            "auth_session",
++            if p.token.is_empty() {
++                String::new()
++            } else {
++                format!("token:{}:{}", p.token, p.uuid)
++            },
++        ),
+         ("auth_xuid", p.xuid.clone()),
+         ("clientid", String::new()),
+-        ("user_type", "msa".into()),
++        ("user_type", if p.token.is_empty() { "offline" } else { "msa" }.into()),
+         ("user_properties", "{}".into()),
+         ("version_name", id.to_string()),
+         (
+diff --git a/launcher/src/java_launch/tests.rs b/launcher/src/java_launch/tests.rs
+index 694a084..40b76ed 100644
+--- a/launcher/src/java_launch/tests.rs
++++ b/launcher/src/java_launch/tests.rs
+@@ -411,3 +411,40 @@ fn server_addresses_split_into_host_and_port() {
+         ("mc.example.org:x", 25565)
+     );
+ }
++
++#[test]
++fn offline_profile_uses_no_credentials_and_the_offline_user_type() {
++    let dir = scratch("offline");
++    let (mc, game, natives, java) = (
++        dir.join("mc"),
++        dir.join("game"),
++        dir.join("natives"),
++        dir.join("java"),
++    );
++    let player = Player {
++        name: "Notch".into(),
++        uuid: "b50ad385829d3141a2167e7d7539ba7f".into(),
++        token: String::new(),
++        xuid: String::new(),
++    };
++    let launch = Launch {
++        minecraft: &mc,
++        game_dir: &game,
++        natives: &natives,
++        java: &java,
++        memory_mb: 2048,
++        jvm_args: &[],
++        player: &player,
++        os: "linux",
++        window: None,
++        server: None,
++    };
++    let arguments = args(&command(&modern(), &launch).unwrap());
++    let value_after = |flag: &str| {
++        let at = arguments.iter().position(|arg| arg == flag).unwrap();
++        arguments[at + 1].as_str()
++    };
++    assert_eq!(value_after("--userType"), "offline");
++    assert_eq!(value_after("--accessToken"), "");
++    assert_eq!(value_after("--xuid"), "");
++}
+diff --git a/launcher/src/main.rs b/launcher/src/main.rs
+index 063baaf..5e5dbbe 100644
+--- a/launcher/src/main.rs
++++ b/launcher/src/main.rs
+@@ -371,6 +371,11 @@ struct Launcher {
+     root_focus: FocusHandle,
+     /// Microsoft accounts (accounts.json), the sign-in under way and what it last showed.
+     accounts: Accounts,
++    /// Name entry and validation feedback for locally stored offline profiles.
++    offline_name_input: line_edit::LineEdit,
++    offline_name_focused: bool,
++    offline_name_focus: FocusHandle,
++    offline_account_error: Option<String>,
+     auth_status: HashMap<String, account::session::Status>,
+     auth_progress: HashMap<String, account::session::Phase>,
+     profile_heads: profile_heads::Heads,
+@@ -695,6 +700,10 @@ impl Launcher {
+             palette: None,
+             toast_seen: None,
+             accounts: Accounts::load(),
++            offline_name_input: line_edit::LineEdit::new(String::new(), 16, 24),
++            offline_name_focused: false,
++            offline_name_focus: cx.focus_handle(),
++            offline_account_error: None,
+             auth_status: HashMap::new(),
+             auth_progress: HashMap::new(),
+             profile_heads: profile_heads::Heads::default(),
+@@ -894,7 +903,7 @@ impl Launcher {
+         if self
+             .auth_checked
+             .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+-            || (self.accounts.accounts.iter()).any(|a| !self.auth_status.contains_key(&a.uuid))
++            || self.accounts.accounts.iter().any(|a| !a.offline && !self.auth_status.contains_key(&a.uuid))
+         {
+             self.load_auth_statuses(false);
+         }
+@@ -1808,8 +1817,9 @@ impl Launcher {
+ 
+     fn load_profile_heads(&mut self) {
+         let resources = self.game_resources();
+-        self.profile_heads
+-            .request(&self.accounts.accounts, resources, &self.tx);
++        // Offline names have no Mojang profile/skin endpoint to query.
++        let microsoft: Vec<_> = self.accounts.accounts.iter().filter(|a| !a.offline).cloned().collect();
++        self.profile_heads.request(&microsoft, resources, &self.tx);
+     }
+ 
+     fn begin_auth_job(&mut self, uuid: &str) -> Option<u64> {
+@@ -1828,6 +1838,11 @@ impl Launcher {
+     fn load_auth_statuses(&mut self, renew_due: bool) {
+         self.auth_checked = Some(Instant::now());
+         for account in self.accounts.accounts.clone() {
++            if account.offline {
++                self.auth_status.remove(&account.uuid);
++                self.auth_progress.remove(&account.uuid);
++                continue;
++            }
+             let Some(generation) = self.begin_auth_job(&account.uuid) else {
+                 continue;
+             };
+@@ -1856,6 +1871,33 @@ impl Launcher {
+         }
+     }
+ 
++    /// Create an offline profile through the account backend; no Microsoft calls or tokens.
++    fn create_offline_account(&mut self) {
++        let name = self.offline_name_input.text().trim().to_owned();
++        if name.is_empty() { self.offline_account_error = Some("Enter an offline player name.".into()); return; }
++        match account::add_offline_account(&name) {
++            Ok(_) => {
++                self.accounts = Accounts::load();
++                self.offline_name_input.set(String::new());
++                self.offline_account_error = None;
++                self.load_profile_heads();
++            }
++            Err(error) => self.offline_account_error = Some(error),
++        }
++    }
++
++    /// Select an account through the backend's shared accounts lock.
++    fn play_as(&mut self, uuid: &str) {
++        match account::select_account(uuid) {
++            Ok(accounts) => {
++                self.accounts = accounts;
++                self.offline_account_error = None;
++                self.load_profile_heads();
++            }
++            Err(error) => self.offline_account_error = Some(error),
++        }
++    }
++
+     fn refresh_account(&mut self, uuid: String) {
+         let Some(generation) = self.begin_auth_job(&uuid) else {
+             return;
+@@ -2383,6 +2425,7 @@ fn account_status_line(
+             Some(State::NeedsRefresh | State::Retry) => ("reload", t.warn),
+             Some(State::SignInRequired) => ("user", t.danger),
+             Some(State::OwnershipRequired) => ("info-box", t.danger),
++            Some(State::Offline) => ("info-box", t.muted),
+             None => ("info-box", t.muted),
+         };
+         (
+@@ -4268,6 +4311,8 @@ impl Launcher {
+             action,
+             &t,
+         ));
++        n += 1;
++        rows = rows.child(index_row(n, tr("Offline profiles"), Some(self.offline_account_entry(cx).into_any_element()), None, &t));
+         (rows, n)
+     }
+ 
+@@ -4281,21 +4326,9 @@ impl Launcher {
+         for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
+             let plays = selected.as_ref() == Some(&a.uuid);
+             let uuid = a.uuid.clone();
++            if a.offline { continue; }
+             let mut actions = div().flex().gap(px(4.));
+-            if plays {
+-                actions = actions.child(
+-                    button(format!("offline-{i}"), "Play offline", Kind::Ghost, &t).on_click(
+-                        cx.listener(|this, _: &ClickEvent, _, cx| {
+-                            let mut accounts = Accounts::load();
+-                            accounts.selected = None;
+-                            if accounts.save().is_ok() {
+-                                this.accounts = accounts;
+-                            }
+-                            cx.notify();
+-                        }),
+-                    ),
+-                );
+-            } else {
++            if !plays {
+                 let uuid = uuid.clone();
+                 actions = actions.child(
+                     button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(
+diff --git a/launcher/src/wardrobe_page.rs b/launcher/src/wardrobe_page.rs
+index cb9d2d4..5823574 100644
+--- a/launcher/src/wardrobe_page.rs
++++ b/launcher/src/wardrobe_page.rs
+@@ -821,6 +821,7 @@ impl Launcher {
+             name: "Preview".into(),
+             skin: None,
+             cape: None,
++            offline: false,
+         };
+         let mut saved = Saved {
+             me: Some(Me {
