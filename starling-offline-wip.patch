@@ -949,6 +949,34 @@ index d00857f..4ad01bc 100644
              .when(configured, |d| {
                  d.child(
                      ui::text(12., FontWeight::NORMAL, 0.45)
+diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
+index 4acdc78..a462b6f 100644
+--- a/launcher/src/heads.rs
++++ b/launcher/src/heads.rs
+@@ -267,6 +267,7 @@ mod tests {
+                 "classic".into(),
+             )),
+             cape: None,
++            offline: false,
+         };
+         let calls = std::cell::Cell::new(0);
+         let fetch = |_: &str| {
+@@ -335,6 +336,7 @@ mod tests {
+             uuid: uuid.into(),
+             skin: None,
+             cape: None,
++            offline: false,
+         };
+         // No default skins in `resources`: the face can only be the session's skin.
+         let none = dir.join("no-resources");
+@@ -370,6 +372,7 @@ mod tests {
+                 "classic".into(),
+             )),
+             cape: None,
++            offline: false,
+         };
+         let head = profile_face_with(&account, &dir.join("cache"), &dir, &|_| None).unwrap();
+         assert_eq!(head[0], [3, 5, 7, 255]);
 diff --git a/launcher/src/java_launch.rs b/launcher/src/java_launch.rs
 index 3ba8d4a..33b78ae 100644
 --- a/launcher/src/java_launch.rs
@@ -1021,7 +1049,7 @@ index 694a084..40b76ed 100644
 +    assert_eq!(value_after("--xuid"), "");
 +}
 diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index 063baaf..5e5dbbe 100644
+index 063baaf..82c5754 100644
 --- a/launcher/src/main.rs
 +++ b/launcher/src/main.rs
 @@ -371,6 +371,11 @@ struct Launcher {
@@ -1080,7 +1108,7 @@ index 063baaf..5e5dbbe 100644
              let Some(generation) = self.begin_auth_job(&account.uuid) else {
                  continue;
              };
-@@ -1856,6 +1871,33 @@ impl Launcher {
+@@ -1856,6 +1871,21 @@ impl Launcher {
          }
      }
  
@@ -1099,22 +1127,10 @@ index 063baaf..5e5dbbe 100644
 +        }
 +    }
 +
-+    /// Select an account through the backend's shared accounts lock.
-+    fn play_as(&mut self, uuid: &str) {
-+        match account::select_account(uuid) {
-+            Ok(accounts) => {
-+                self.accounts = accounts;
-+                self.offline_account_error = None;
-+                self.load_profile_heads();
-+            }
-+            Err(error) => self.offline_account_error = Some(error),
-+        }
-+    }
-+
      fn refresh_account(&mut self, uuid: String) {
          let Some(generation) = self.begin_auth_job(&uuid) else {
              return;
-@@ -2383,6 +2425,7 @@ fn account_status_line(
+@@ -2383,6 +2413,7 @@ fn account_status_line(
              Some(State::NeedsRefresh | State::Retry) => ("reload", t.warn),
              Some(State::SignInRequired) => ("user", t.danger),
              Some(State::OwnershipRequired) => ("info-box", t.danger),
@@ -1122,7 +1138,7 @@ index 063baaf..5e5dbbe 100644
              None => ("info-box", t.muted),
          };
          (
-@@ -4268,6 +4311,8 @@ impl Launcher {
+@@ -4268,6 +4299,8 @@ impl Launcher {
              action,
              &t,
          ));
@@ -1131,7 +1147,7 @@ index 063baaf..5e5dbbe 100644
          (rows, n)
      }
  
-@@ -4281,21 +4326,9 @@ impl Launcher {
+@@ -4281,21 +4314,9 @@ impl Launcher {
          for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
              let plays = selected.as_ref() == Some(&a.uuid);
              let uuid = a.uuid.clone();
@@ -1155,6 +1171,51 @@ index 063baaf..5e5dbbe 100644
                  let uuid = uuid.clone();
                  actions = actions.child(
                      button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(
+@@ -5706,6 +5727,7 @@ mod tests {
+             name: "TestAccount".into(),
+             skin: None,
+             cape: None,
++            offline: false,
+         }));
+         assert!(sign_in_change(&mut shown, SignInState::Starting).is_some());
+         assert!(sign_in_change(&mut shown, SignInState::Starting).is_none());
+diff --git a/launcher/src/switch_page.rs b/launcher/src/switch_page.rs
+index 4062a2e..0012045 100644
+--- a/launcher/src/switch_page.rs
++++ b/launcher/src/switch_page.rs
+@@ -6,16 +6,18 @@ impl Launcher {
+     /// The chip's two lines: the name that plays, and how.
+     pub(super) fn who_plays(&self) -> (String, &'static str) {
+         match self.accounts.selected() {
+-            Some(a) => (a.name.clone(), tr("Microsoft account")),
++            Some(a) => (a.name.clone(), if a.offline { "Offline profile" } else { tr("Microsoft account") }),
+             None => (String::new(), tr("Sign in with Microsoft")),
+         }
+     }
+ 
+     pub(super) fn play_as(&mut self, uuid: &str) {
+-        let mut accounts = Accounts::load();
+-        let done = accounts.play_as(uuid).and_then(|()| accounts.save());
+-        match done {
+-            Ok(()) => self.accounts = accounts,
++        match account::select_account(uuid) {
++            Ok(accounts) => {
++                self.accounts = accounts;
++                self.offline_account_error = None;
++                self.load_profile_heads();
++            }
+             Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
+         }
+         self.account_menu = false;
+@@ -26,7 +28,7 @@ impl Launcher {
+         self.accounts
+             .accounts
+             .iter()
+-            .map(|a| (a.uuid.clone(), a.name.clone(), tr("Microsoft")))
++            .map(|a| (a.uuid.clone(), a.name.clone(), if a.offline { "Offline" } else { tr("Microsoft") }))
+             .collect()
+     }
+ 
 diff --git a/launcher/src/wardrobe_page.rs b/launcher/src/wardrobe_page.rs
 index cb9d2d4..5823574 100644
 --- a/launcher/src/wardrobe_page.rs
