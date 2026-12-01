@@ -867,7 +867,7 @@ index 28aac12..43c2481 100644
          let secrets = serde_json::from_str(
              r#"{"refresh_token":"r","minecraft_token":"t","minecraft_expires_at":1,"owns":true}"#,
 diff --git a/launcher/src/glass_account.rs b/launcher/src/glass_account.rs
-index d00857f..4ad01bc 100644
+index d00857f..5595dca 100644
 --- a/launcher/src/glass_account.rs
 +++ b/launcher/src/glass_account.rs
 @@ -37,7 +37,11 @@ impl Launcher {
@@ -883,7 +883,7 @@ index d00857f..4ad01bc 100644
              ),
              None => (
                  None,
-@@ -89,6 +93,57 @@ impl Launcher {
+@@ -89,6 +93,105 @@ impl Launcher {
          div().flex().flex_col().child(header)
      }
  
@@ -938,17 +938,98 @@ index d00857f..4ad01bc 100644
 +        section
 +    }
 +
++    /// Choose a provider before adding an account, without changing reauthentication.
++    pub(super) fn add_account_chooser(&mut self, cx: &mut Context<Self>) -> Div {
++        let t = self.theme;
++        let mut panel = div().flex().flex_col().gap(px(8.));
++        if !self.add_account_open {
++            return panel.child(button("open-add-account", "Add account", Kind::Secondary, &t)
++                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
++                    this.add_account_open = true;
++                    this.add_account_offline = false;
++                    this.offline_account_error = None;
++                    cx.notify();
++                })));
++        }
++        let microsoft = button("choose-microsoft", "Microsoft", Kind::Secondary, &t);
++        let microsoft = if account::client_id().is_some() {
++            microsoft.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
++                this.add_account_open = false;
++                this.add_account_offline = false;
++                this.start_sign_in();
++                cx.notify();
++            }))
++        } else { disabled(microsoft) };
++        panel = panel.child(ui::text(14., FontWeight::SEMIBOLD, 0.9).child(tr("Choose an account type")))
++            .child(div().flex().gap(px(8.))
++                .child(microsoft)
++                .child(button("choose-offline", "Offline", Kind::Secondary, &t)
++                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
++                        this.add_account_offline = true;
++                        this.offline_account_error = None;
++                        this.offline_name_focused = true;
++                        window.focus(&this.offline_name_focus, cx);
++                        cx.notify();
++                    })))
++                .child(button("close-add-account", "Cancel", Kind::Ghost, &t)
++                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
++                        this.add_account_open = false;
++                        this.add_account_offline = false;
++                        this.offline_name_focused = false;
++                        window.blur(cx);
++                        cx.notify();
++                    }))));
++        if account::client_id().is_none() {
++            panel = panel.child(ui::text(12., FontWeight::NORMAL, 0.6).child(tr(account::NOT_CONFIGURED)));
++        }
++        if self.add_account_offline { panel = panel.child(self.offline_account_entry(cx)); }
++        panel
++    }
++
      /// The Microsoft card: the accounts signed in here, then adding one (the mockup's card).
      fn glass_microsoft_card(&mut self, cx: &mut Context<Self>) -> Div {
          let t = self.theme;
-@@ -182,6 +237,7 @@ impl Launcher {
-                     .child(note),
-             )
-             .children(button)
-+            .child(self.offline_account_entry(cx).mt(px(22.)))
-             .when(configured, |d| {
-                 d.child(
-                     ui::text(12., FontWeight::NORMAL, 0.45)
+@@ -120,38 +223,8 @@ impl Launcher {
+         };
+         // Adding an account is the mockup's white button; signing one in again, the code and
+         // the waiting keep their own buttons.
+-        let button: Option<AnyElement> = if configured && idle && self.sign_in_target.is_none() {
+-            Some(
+-                keyboard(
+-                    div()
+-                        .id("glass-sign-in")
+-                        .flex()
+-                        .items_center()
+-                        .justify_center()
+-                        .gap(px(10.))
+-                        .h(px(48.))
+-                        .w_full()
+-                        .mt(px(24.))
+-                        .rounded(px(radius::ROW))
+-                        .bg(gpui::white())
+-                        // On a light plate, Microsoft's white button keeps an edge.
+-                        .when(ui::light(), |d| d.border_1().border_color(ui::white(0.15)))
+-                        .cursor_pointer()
+-                        .hover(|s| s.opacity(0.9))
+-                        .font_family(horizon_theme::glass::FONT)
+-                        .text_size(px(15.))
+-                        .font_weight(FontWeight::SEMIBOLD)
+-                        .text_color(gpui::rgb(0x100a1f))
+-                        .child(microsoft::logo(18.))
+-                        .child(tr("Sign in with Microsoft")),
+-                    &t,
+-                )
+-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+-                    this.start_sign_in();
+-                    cx.notify();
+-                }))
+-                .into_any_element(),
+-            )
++        let button: Option<AnyElement> = if idle && self.sign_in_target.is_none() {
++            Some(self.add_account_chooser(cx).mt(px(24.)).into_any_element())
+         } else {
+             action.map(|a| div().mt(px(20.)).child(a).into_any_element())
+         };
 diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
 index 4acdc78..a462b6f 100644
 --- a/launcher/src/heads.rs
@@ -1049,13 +1130,16 @@ index 694a084..40b76ed 100644
 +    assert_eq!(value_after("--xuid"), "");
 +}
 diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index 063baaf..82c5754 100644
+index 063baaf..1a87265 100644
 --- a/launcher/src/main.rs
 +++ b/launcher/src/main.rs
-@@ -371,6 +371,11 @@ struct Launcher {
+@@ -371,6 +371,14 @@ struct Launcher {
      root_focus: FocusHandle,
      /// Microsoft accounts (accounts.json), the sign-in under way and what it last showed.
      accounts: Accounts,
++    /// State of the add-account provider chooser.
++    add_account_open: bool,
++    add_account_offline: bool,
 +    /// Name entry and validation feedback for locally stored offline profiles.
 +    offline_name_input: line_edit::LineEdit,
 +    offline_name_focused: bool,
@@ -1064,10 +1148,12 @@ index 063baaf..82c5754 100644
      auth_status: HashMap<String, account::session::Status>,
      auth_progress: HashMap<String, account::session::Phase>,
      profile_heads: profile_heads::Heads,
-@@ -695,6 +700,10 @@ impl Launcher {
+@@ -695,6 +703,12 @@ impl Launcher {
              palette: None,
              toast_seen: None,
              accounts: Accounts::load(),
++            add_account_open: false,
++            add_account_offline: false,
 +            offline_name_input: line_edit::LineEdit::new(String::new(), 16, 24),
 +            offline_name_focused: false,
 +            offline_name_focus: cx.focus_handle(),
@@ -1075,7 +1161,7 @@ index 063baaf..82c5754 100644
              auth_status: HashMap::new(),
              auth_progress: HashMap::new(),
              profile_heads: profile_heads::Heads::default(),
-@@ -894,7 +903,7 @@ impl Launcher {
+@@ -894,7 +908,7 @@ impl Launcher {
          if self
              .auth_checked
              .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
@@ -1084,7 +1170,7 @@ index 063baaf..82c5754 100644
          {
              self.load_auth_statuses(false);
          }
-@@ -1808,8 +1817,9 @@ impl Launcher {
+@@ -1808,8 +1822,9 @@ impl Launcher {
  
      fn load_profile_heads(&mut self) {
          let resources = self.game_resources();
@@ -1096,7 +1182,7 @@ index 063baaf..82c5754 100644
      }
  
      fn begin_auth_job(&mut self, uuid: &str) -> Option<u64> {
-@@ -1828,6 +1838,11 @@ impl Launcher {
+@@ -1828,6 +1843,11 @@ impl Launcher {
      fn load_auth_statuses(&mut self, renew_due: bool) {
          self.auth_checked = Some(Instant::now());
          for account in self.accounts.accounts.clone() {
@@ -1108,7 +1194,7 @@ index 063baaf..82c5754 100644
              let Some(generation) = self.begin_auth_job(&account.uuid) else {
                  continue;
              };
-@@ -1856,6 +1871,21 @@ impl Launcher {
+@@ -1856,6 +1876,21 @@ impl Launcher {
          }
      }
  
@@ -1130,7 +1216,7 @@ index 063baaf..82c5754 100644
      fn refresh_account(&mut self, uuid: String) {
          let Some(generation) = self.begin_auth_job(&uuid) else {
              return;
-@@ -2383,6 +2413,7 @@ fn account_status_line(
+@@ -2383,6 +2418,7 @@ fn account_status_line(
              Some(State::NeedsRefresh | State::Retry) => ("reload", t.warn),
              Some(State::SignInRequired) => ("user", t.danger),
              Some(State::OwnershipRequired) => ("info-box", t.danger),
@@ -1138,16 +1224,25 @@ index 063baaf..82c5754 100644
              None => ("info-box", t.muted),
          };
          (
-@@ -4268,6 +4299,8 @@ impl Launcher {
-             action,
+@@ -4261,11 +4297,14 @@ impl Launcher {
+         let (mut rows, mut n) = self.microsoft_rows(cx);
+         n += 1;
+         let (title, detail, action) = self.sign_in_parts(cx);
++        let busy_or_error = matches!(self.sign_in_state, Some(SignInState::Starting | SignInState::Code(_) | SignInState::Working(_) | SignInState::Done(Err(_))));
++        let adding = !busy_or_error && self.sign_in_target.is_none();
++        let chooser = adding.then(|| self.add_account_chooser(cx).into_any_element());
+         rows = rows.child(index_row(
+             n,
+-            title,
+-            Some(detail.into_any_element()),
+-            action,
++            if adding { tr("Add account").to_string() } else { title },
++            if adding { chooser } else { Some(detail.into_any_element()) },
++            if adding { None } else { action },
              &t,
          ));
-+        n += 1;
-+        rows = rows.child(index_row(n, tr("Offline profiles"), Some(self.offline_account_entry(cx).into_any_element()), None, &t));
          (rows, n)
-     }
- 
-@@ -4281,21 +4314,9 @@ impl Launcher {
+@@ -4281,21 +4320,9 @@ impl Launcher {
          for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
              let plays = selected.as_ref() == Some(&a.uuid);
              let uuid = a.uuid.clone();
@@ -1171,7 +1266,7 @@ index 063baaf..82c5754 100644
                  let uuid = uuid.clone();
                  actions = actions.child(
                      button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(
-@@ -5706,6 +5727,7 @@ mod tests {
+@@ -5706,6 +5733,7 @@ mod tests {
              name: "TestAccount".into(),
              skin: None,
              cape: None,
