@@ -819,10 +819,127 @@ index 14b0d21..d2442b6 100644
 +    assert!(status.message.contains("no Microsoft session"));
 +}
 diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
-index 28aac12..43c2481 100644
+index 28aac12..b8306c7 100644
 --- a/launcher/src/backend.rs
 +++ b/launcher/src/backend.rs
-@@ -2041,7 +2041,34 @@ pub fn java_game(
+@@ -1979,6 +1979,116 @@ fn preparer_binary(dir: &Path) -> Option<PathBuf> {
+     binary.is_file().then_some(binary)
+ }
+ 
++/// Whether the selected (or default) profile is a valid local offline profile. This is deliberately
++/// not an ownership claim and does not authorize a Microsoft session.
++fn selected_offline_profile(accounts: &account::Accounts) -> bool {
++    accounts
++        .selected()
++        .or_else(|| accounts.accounts.first())
++        .is_some_and(account::offline::valid_account)
++}
++
++/// Fetches Mojang's public version metadata and game files against the pins from Horizon's
++/// research-lock. The downloader validates the version manifest, client jar, libraries, asset
++/// index and each asset by Mojang's SHA-1/size metadata; this does not grant or assert a license.
++fn verify_mojang_assets(pins: &sources::Pins, dir: &Path) -> Result<(), String> {
++    let version_file = dir
++        .join("versions")
++        .join(mojang::relative(&pins.version)?)
++        .join(mojang::relative(&format!("{}.json", pins.version))?);
++    let version = read_json(&version_file).ok_or_else(|| {
++        format!("Mojang's version file is missing or invalid: {}", version_file.display())
++    })?;
++    let asset_id = version["assetIndex"]["id"]
++        .as_str()
++        .ok_or("Mojang's version file has no asset index id")?;
++    let index_file = dir
++        .join("assets/indexes")
++        .join(mojang::relative(&format!("{asset_id}.json"))?);
++    let index = read_json(&index_file).ok_or_else(|| {
++        format!("Mojang's asset index is missing or invalid: {}", index_file.display())
++    })?;
++    let objects = index["objects"]
++        .as_object()
++        .ok_or("Mojang's asset index has no objects")?;
++    let mut checked = std::collections::HashMap::<&str, u64>::new();
++    for object in objects.values() {
++        let hash = object["hash"]
++            .as_str()
++            .ok_or("Mojang's asset index contains an object without a hash")?;
++        if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++            return Err(format!("Mojang's asset index contains an invalid hash: {hash:?}"));
++        }
++        let expected_size = object["size"]
++            .as_u64()
++            .ok_or("Mojang's asset index has an object without a size")?;
++        if let Some(previous_size) = checked.insert(hash, expected_size) {
++            if previous_size != expected_size {
++                return Err(format!("Mojang's asset index disagrees on size for {hash}"));
++            }
++            continue;
++        }
++        let path = dir.join("assets/objects").join(&hash[..2]).join(hash);
++        let actual_size = fs::metadata(&path)
++            .map(|metadata| metadata.len())
++            .map_err(|_| format!("Mojang asset is missing: {}", path.display()))?;
++        if actual_size != expected_size {
++            return Err(format!(
++                "Mojang asset has the wrong size: {}",
++                path.display()
++            ));
++        }
++        match sources::sha1_file(&path) {
++            Some(actual) if actual.eq_ignore_ascii_case(hash) => {}
++            Some(_) => {
++                return Err(format!(
++                    "Mojang asset failed SHA-1 verification: {}",
++                    path.display()
++                ));
++            }
++            None => return Err(format!("Mojang asset is missing: {}", path.display())),
++        }
++    }
++    Ok(())
++}
++
++fn download_public_mojang(
++    pins: &sources::Pins,
++    dir: &Path,
++    fetch: sources::Fetch,
++    log: &dyn Fn(String),
++) -> Result<(), String> {
++    let os = match sources::Os::current() {
++        sources::Os::Linux => "linux",
++        sources::Os::MacOs => "osx",
++        sources::Os::Windows => "windows",
++    };
++    log(format!(
++        "Downloading public Mojang files for Minecraft {} with a local offline profile; this does not verify or grant a license",
++        pins.version
++    ));
++    mojang::download(pins, dir, os, 8, fetch, &mojang::CANCEL, log)
++        .map_err(|e| format!("Mojang files for Minecraft {} could not be downloaded: {e}", pins.version))?;
++    // The downloader may log partial asset failures while leaving the game files usable. For
++    // offline Play, reject that partial state rather than starting with missing sounds/resources.
++    verify_mojang_assets(pins, dir)
++}
++
++/// Uses public Mojang files only for a valid selected offline profile; all other profiles keep
++/// the existing strict owner gate. Used only when the chosen local install lacks the pinned game.
++fn download_for_install(
++    pins: &sources::Pins,
++    dir: &Path,
++    fetch: sources::Fetch,
++    log: &dyn Fn(String),
++) -> Result<(), String> {
++    if selected_offline_profile(&account::Accounts::load()) {
++        download_public_mojang(pins, dir, fetch, log)
++    } else {
++        download_for_owner(pins, dir, fetch, log)
++    }
++}
++
+ /// Downloads the pinned version from Mojang into `dir` when an account in the launcher owns
+ /// Minecraft (asked again now), else says what signing in would do, as the last line of the
+ /// not-found error.
+@@ -2041,7 +2151,34 @@ pub fn java_game(
              instance.name
          )
      })?;
@@ -858,7 +975,126 @@ index 28aac12..43c2481 100644
      let minecraft = data_dir().join("minecraft");
      let id = mojang::relative(&game.minecraft)?;
      let natives = minecraft.join("natives").join(&id);
-@@ -4619,6 +4646,7 @@ mod tests {
+@@ -2053,10 +2190,24 @@ pub fn java_game(
+             .join(".downloaded"))
+     };
+     let marker = downloaded(&game.minecraft)?;
+-    if !marker.is_file() {
++    let version_dir = minecraft.join("versions").join(&id);
++    if !marker.is_file()
++        || !version_dir.join(format!("{}.json", game.minecraft)).is_file()
++        || !version_dir.join(format!("{}.jar", game.minecraft)).is_file()
++    {
+         let listed = crate::minecraft_versions::load()?;
+         let version = listed.find(&game.minecraft)?;
+-        download_version_for_owner(&version.id, &version.sha1, log)?;
++        if offline_selected {
++            let fetch = |url: &str| -> Result<Vec<u8>, String> {
++                let mut body = Vec::new();
++                get(url)?.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
++                Ok(body)
++            };
++            let pins = sources::Pins::for_version(&version.id, &version.sha1);
++            download_public_mojang(&pins, &minecraft, &fetch, log)?;
++        } else {
++            download_version_for_owner(&version.id, &version.sha1, log)?;
++        }
+         fs::write(&marker, "").map_err(|e| format!("{}: {e}", marker.display()))?;
+     }
+     // The Java the game needs, which also runs a loader's installer.
+@@ -2366,7 +2517,8 @@ pub fn preparer(
+                     sources::Resolved::Folder(dir) => dir,
+                     sources::Resolved::NotFound(checked) => {
+                         let not_found = sources::not_found(&version, &checked, minecraft);
+-                        download_for_owner(&pins, &own, &fetch, log).map_err(|e| not_found + &e)?;
++                        download_for_install(&pins, &own, &fetch, log)
++                            .map_err(|e| not_found + &e)?;
+                         own
+                     }
+                 }
+@@ -4583,11 +4735,77 @@ mod tests {
+         }
+     }
+ 
+-    /// The launcher downloads Mojang's game files (client jar, libraries, assets) only for an
+-    /// account the services said owns the game: never without one, and never past the gate by
+-    /// the developer option (`Settings::dev_offline`), whose pass has no owner.
++    /// Public asset downloads must be complete and match Mojang's size and SHA-1 metadata.
+     #[test]
+-    fn mojang_downloads_only_for_an_owner() {
++    fn offline_asset_check_rejects_missing_and_corrupt_resources() {
++        let dir = std::env::temp_dir()
++            .join(format!("horizon-offline-assets-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        let pins = sources::Pins::read(&serde_json::json!({ "minecraft": {
++            "version": "26.3",
++            "client_sha1": "00",
++            "manifest_sha1": "00",
++        }}))
++        .unwrap();
++        let bytes = b"official test asset";
++        let hash = sources::sha1_hex(bytes);
++        let version_dir = dir.join("versions/26.3");
++        fs::create_dir_all(&version_dir).unwrap();
++        fs::write(
++            version_dir.join("26.3.json"),
++            serde_json::to_vec(&serde_json::json!({ "assetIndex": { "id": "test-index" } }))
++                .unwrap(),
++        )
++        .unwrap();
++        let index_dir = dir.join("assets/indexes");
++        fs::create_dir_all(&index_dir).unwrap();
++        fs::write(
++            index_dir.join("test-index.json"),
++            serde_json::to_vec(&serde_json::json!({ "objects": {
++                "sound": { "hash": hash.clone(), "size": bytes.len() }
++            }}))
++            .unwrap(),
++        )
++        .unwrap();
++        let asset = dir
++            .join("assets/objects")
++            .join(&hash[..2])
++            .join(&hash);
++        fs::create_dir_all(asset.parent().unwrap()).unwrap();
++        fs::write(&asset, bytes).unwrap();
++        assert!(verify_mojang_assets(&pins, &dir).is_ok());
++        fs::write(&asset, b"x").unwrap();
++        assert!(verify_mojang_assets(&pins, &dir)
++            .unwrap_err()
++            .contains("wrong size"));
++        fs::remove_file(&asset).unwrap();
++        assert!(verify_mojang_assets(&pins, &dir)
++            .unwrap_err()
++            .contains("missing"));
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    /// Public Minecraft downloads are restricted to a valid offline profile; normal accounts
++    /// retain the existing Microsoft ownership gate.
++    #[test]
++    fn owner_gate_and_offline_download_routes_are_separate() {
++        let offline = account::offline::account("OfflineTester").unwrap();
++        let mut accounts = account::Accounts::default();
++        assert!(!selected_offline_profile(&accounts));
++        accounts.accounts.push(offline.clone());
++        accounts.selected = Some(offline.uuid.clone());
++        assert!(selected_offline_profile(&accounts));
++        accounts.accounts[0].uuid = "not-the-offline-uuid".into();
++        assert!(!selected_offline_profile(&accounts));
++        accounts.accounts[0] = account::Account {
++            uuid: "069a79f444e94726a5befca90e38aaf5".into(),
++            name: "Notch".into(),
++            skin: None,
++            cape: None,
++            offline: false,
++        };
++        assert!(!selected_offline_profile(&accounts));
++
+         let dir = std::env::temp_dir().join(format!("horizon-owner-only-{}", std::process::id()));
+         let _ = fs::remove_dir_all(&dir);
+         let pins = sources::Pins::read(&serde_json::json!({ "minecraft": {
+@@ -4619,6 +4837,7 @@ mod tests {
              name: "Notch".into(),
              skin: None,
              cape: None,
@@ -866,6 +1102,40 @@ index 28aac12..43c2481 100644
          };
          let secrets = serde_json::from_str(
              r#"{"refresh_token":"r","minecraft_token":"t","minecraft_expires_at":1,"owns":true}"#,
+@@ -4646,8 +4865,9 @@ mod tests {
+         assert!(asked.lock().unwrap().is_empty());
+         let _ = fs::remove_dir_all(&dir);
+ 
+-        // In the sources: one call downloads the game, in `download_for`, and the only caller
+-        // of that asks the strict gate. Game-file hosts appear nowhere else.
++        // Two narrowly scoped download paths: the existing owner-gated one and the public
++        // Mojang-file path, reachable only through a valid selected offline profile. Hosts stay
++        // confined to the downloader.
+         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+         let mut files = vec![src.clone()];
+         let mut sources = Vec::new();
+@@ -4672,16 +4892,19 @@ mod tests {
+                     .map(move |_| name.as_str())
+             })
+             .collect();
+-        assert_eq!(calls, ["backend.rs"]);
++        assert_eq!(calls, ["backend.rs", "backend.rs"]);
+         let backend = &sources.iter().find(|(n, ..)| n == "backend.rs").unwrap().2;
+         let body = |f: &str| {
+             let start = backend.find(&format!("\nfn {f}(")).unwrap();
+             &backend[start..start + backend[start + 1..].find("\n}\n").unwrap()]
+         };
+         assert!(body("download_for").contains("mojang::download("));
++        assert!(body("download_public_mojang").contains("mojang::download("));
++        assert!(body("download_for_install").contains("selected_offline_profile("));
++        assert!(body("download_for_install").contains("download_for_owner("));
+         assert!(body("download_for_owner").contains("account::launch("));
+         assert!(!body("download_for_owner").contains("launch_for_game("));
+-        // `download_for` is defined once and called once, by `download_for_owner`.
++        // `download_for` remains defined once and called once, only under the strict owner gate.
+         assert_eq!(backend.matches("download_for(").count(), 2);
+         assert!(body("download_for_owner").contains("download_for("));
+         // Refilling an incomplete store asks the same gate and names no host or download itself.
 diff --git a/launcher/src/glass_account.rs b/launcher/src/glass_account.rs
 index d00857f..5595dca 100644
 --- a/launcher/src/glass_account.rs
@@ -1030,6 +1300,35 @@ index d00857f..5595dca 100644
          } else {
              action.map(|a| div().mt(px(20.)).child(a).into_any_element())
          };
+diff --git a/launcher/src/glass_home.rs b/launcher/src/glass_home.rs
+index 449b0dc..b946705 100644
+--- a/launcher/src/glass_home.rs
++++ b/launcher/src/glass_home.rs
+@@ -448,12 +448,8 @@ impl Launcher {
+                 };
+                 let press = play_press(
+                     ready,
+-                    if horizon_launcher::developer_offline::selected() {
+-                        Some(true)
+-                    } else {
+-                        self.owner
+-                    },
+-                    false,
++                    self.play_owner(),
++                    self.preparing || running || self.starting_client.is_some(),
+                 );
+                 let main = body(label.into(), icon).id("play").cursor_pointer();
+                 let main = match (&update, press) {
+@@ -471,8 +467,7 @@ impl Launcher {
+                     (None, PlayPress::PrepareThenPlay) => {
+                         main.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                             this.picker.open = false;
+-                            this.play_when_prepared = this.selected().cloned();
+-                            this.prepare(backend::MinecraftFrom::Install);
++                            this.prepare_then_play();
+                             cx.notify();
+                         }))
+                     }
 diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
 index 4acdc78..a462b6f 100644
 --- a/launcher/src/heads.rs
@@ -1058,6 +1357,33 @@ index 4acdc78..a462b6f 100644
          };
          let head = profile_face_with(&account, &dir.join("cache"), &dir, &|_| None).unwrap();
          assert_eq!(head[0], [3, 5, 7, 255]);
+diff --git a/launcher/src/home.rs b/launcher/src/home.rs
+index eaa26bd..c8bab1c 100644
+--- a/launcher/src/home.rs
++++ b/launcher/src/home.rs
+@@ -245,11 +245,7 @@ impl Launcher {
+             ));
+         match play_press(
+             ready,
+-            if horizon_launcher::developer_offline::selected() {
+-                Some(true)
+-            } else {
+-                self.owner
+-            },
++            self.play_owner(),
+             self.preparing || running,
+         ) {
+             PlayPress::Nothing => play = disabled(play),
+@@ -263,8 +259,7 @@ impl Launcher {
+             PlayPress::PrepareThenPlay => {
+                 play = play.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                     this.picker.open = false;
+-                    this.play_when_prepared = this.selected().cloned();
+-                    this.prepare(backend::MinecraftFrom::Install);
++                    this.prepare_then_play();
+                     cx.notify();
+                 }))
+             }
 diff --git a/launcher/src/java_launch.rs b/launcher/src/java_launch.rs
 index 3ba8d4a..33b78ae 100644
 --- a/launcher/src/java_launch.rs
@@ -1130,7 +1456,7 @@ index 694a084..40b76ed 100644
 +    assert_eq!(value_after("--xuid"), "");
 +}
 diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index 063baaf..1a87265 100644
+index 063baaf..75cd503 100644
 --- a/launcher/src/main.rs
 +++ b/launcher/src/main.rs
 @@ -371,6 +371,14 @@ struct Launcher {
@@ -1170,7 +1496,72 @@ index 063baaf..1a87265 100644
          {
              self.load_auth_statuses(false);
          }
-@@ -1808,8 +1822,9 @@ impl Launcher {
+@@ -1622,9 +1636,13 @@ impl Launcher {
+         cx.notify();
+     }
+ 
+-    /// Prepares the selected version, its Minecraft files from the player's install or, for an
+-    /// owner who asks, from Mojang.
++    /// Prepares the selected version and required Minecraft files for the active account path.
+     fn prepare(&mut self, from: backend::MinecraftFrom) {
++        // All entry points share this gate: another click/page must not start a second worker
++        // writing the same installation files.
++        if self.preparing {
++            return;
++        }
+         let Some(tag) = self.selected().cloned() else {
+             return;
+         };
+@@ -1674,6 +1692,37 @@ impl Launcher {
+         self.download_seen = None;
+     }
+ 
++    /// The Home button's one-click path: prepare the selected Horizon installation once, then
++    /// launch that exact tag only after preparation succeeds and its files validate.
++    fn prepare_then_play(&mut self) {
++        if self.preparing || self.client.is_some() || self.starting_client.is_some() {
++            return;
++        }
++        let Some(tag) = self.selected().cloned() else {
++            return;
++        };
++        // The cached UI state can change between drawing and handling the click.
++        if backend::is_prepared(&tag) {
++            self.play();
++            return;
++        }
++        self.prepare(backend::MinecraftFrom::Install);
++        // `prepare` sets this synchronously after queuing its worker. A rejected duplicate cannot
++        // hijack the result of an already-running preparation.
++        if self.preparing {
++            self.play_when_prepared = Some(tag);
++        }
++    }
++
++    /// Offline profiles may prepare the offline client without Microsoft ownership verification.
++    fn play_owner(&self) -> Option<bool> {
++        play_owner(
++            self.owner,
++            self.accounts.selected().is_some_and(|account| account.offline),
++            horizon_launcher::developer_offline::selected(),
++        )
++    }
++
+     fn play(&mut self) {
+         let java = self
+             .selected_instance()
+@@ -1755,6 +1804,10 @@ impl Launcher {
+     /// Starts the game: the session first (a network round trip when the token needs
+     /// renewing), then `drain` starts the process when it arrives.
+     fn start_client(&mut self, tag: String) {
++        // Multiple shortcuts can arrive from different pages; only one Horizon start may be active.
++        if self.client.is_some() || self.starting_client.is_some() {
++            return;
++        }
+         self.client_error = None;
+         self.crash = None;
+         self.prepare_log.clear();
+@@ -1808,8 +1861,9 @@ impl Launcher {
  
      fn load_profile_heads(&mut self) {
          let resources = self.game_resources();
@@ -1182,7 +1573,7 @@ index 063baaf..1a87265 100644
      }
  
      fn begin_auth_job(&mut self, uuid: &str) -> Option<u64> {
-@@ -1828,6 +1843,11 @@ impl Launcher {
+@@ -1828,6 +1882,11 @@ impl Launcher {
      fn load_auth_statuses(&mut self, renew_due: bool) {
          self.auth_checked = Some(Instant::now());
          for account in self.accounts.accounts.clone() {
@@ -1194,7 +1585,7 @@ index 063baaf..1a87265 100644
              let Some(generation) = self.begin_auth_job(&account.uuid) else {
                  continue;
              };
-@@ -1856,6 +1876,21 @@ impl Launcher {
+@@ -1856,6 +1915,21 @@ impl Launcher {
          }
      }
  
@@ -1216,7 +1607,7 @@ index 063baaf..1a87265 100644
      fn refresh_account(&mut self, uuid: String) {
          let Some(generation) = self.begin_auth_job(&uuid) else {
              return;
-@@ -2383,6 +2418,7 @@ fn account_status_line(
+@@ -2383,6 +2457,7 @@ fn account_status_line(
              Some(State::NeedsRefresh | State::Retry) => ("reload", t.warn),
              Some(State::SignInRequired) => ("user", t.danger),
              Some(State::OwnershipRequired) => ("info-box", t.danger),
@@ -1224,7 +1615,51 @@ index 063baaf..1a87265 100644
              None => ("info-box", t.muted),
          };
          (
-@@ -4261,11 +4297,14 @@ impl Launcher {
+@@ -2410,6 +2485,16 @@ fn sign_in_change(shown: &mut Option<SignInState>, next: SignInState) -> Option<
+     Some(next)
+ }
+ 
++/// Offline profiles and the developer-offline mode can prepare the offline client without a
++/// Microsoft ownership check; otherwise preserve the asynchronously checked owner state.
++fn play_owner(owner: Option<bool>, offline_profile: bool, developer_offline: bool) -> Option<bool> {
++    if offline_profile || developer_offline {
++        Some(true)
++    } else {
++        owner
++    }
++}
++
+ /// `owner`: whether an account here owns the game, by the keychain (`Launcher::owner`).
+ fn play_press(prepared: bool, owner: Option<bool>, busy: bool) -> PlayPress {
+     match (prepared, owner) {
+@@ -2427,6 +2512,26 @@ fn starts_now(prepared: bool, preparing: bool, running: bool) -> bool {
+     play_press(prepared, None, preparing || running) == PlayPress::Play
+ }
+ 
++#[cfg(test)]
++mod play_flow_tests {
++    use super::*;
++
++    #[test]
++    fn offline_profile_can_prepare_without_microsoft_ownership() {
++        assert_eq!(play_owner(None, true, false), Some(true));
++        assert_eq!(
++            play_press(false, play_owner(None, true, false), false),
++            PlayPress::PrepareThenPlay
++        );
++    }
++
++    #[test]
++    fn busy_play_press_cannot_start_or_prepare_again() {
++        assert_eq!(play_press(false, Some(true), true), PlayPress::Nothing);
++        assert_eq!(play_press(true, Some(true), true), PlayPress::Nothing);
++    }
++}
++
+ /// Whether `tag` can start being deleted now: it is installed, no install is writing it, and it
+ /// is not already going. Another version deleting at the same time does not stop it.
+ fn removable(
+@@ -4261,11 +4366,14 @@ impl Launcher {
          let (mut rows, mut n) = self.microsoft_rows(cx);
          n += 1;
          let (title, detail, action) = self.sign_in_parts(cx);
@@ -1242,7 +1677,7 @@ index 063baaf..1a87265 100644
              &t,
          ));
          (rows, n)
-@@ -4281,21 +4320,9 @@ impl Launcher {
+@@ -4281,21 +4389,9 @@ impl Launcher {
          for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
              let plays = selected.as_ref() == Some(&a.uuid);
              let uuid = a.uuid.clone();
@@ -1266,7 +1701,7 @@ index 063baaf..1a87265 100644
                  let uuid = uuid.clone();
                  actions = actions.child(
                      button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(
-@@ -5706,6 +5733,7 @@ mod tests {
+@@ -5706,6 +5802,7 @@ mod tests {
              name: "TestAccount".into(),
              skin: None,
              cape: None,
